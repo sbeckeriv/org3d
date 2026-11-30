@@ -24,7 +24,8 @@ pub fn extract(path: &Path) -> Result<ThreeMfMeta> {
     let thumbnail = extract_thumbnail(&mut archive);
     let model_xml = read_model_xml(&mut archive)?;
 
-    let doc = roxmltree::Document::parse(&model_xml).context("invalid XML in 3mf model")?;
+    let mut patched = String::new();
+    let doc = parse_xml(&model_xml, &mut patched).context("invalid XML in 3mf model")?;
 
     let mut meta = ThreeMfMeta {
         title: None,
@@ -196,7 +197,8 @@ pub fn to_binary_stl(path: &Path) -> Result<Vec<u8>> {
         .context("no .model file found in 3mf")?;
 
     let main_xml = xml_by_path.get(&main_key).unwrap().clone();
-    let main_doc = roxmltree::Document::parse(&main_xml).context("invalid main model XML")?;
+    let mut main_patched = String::new();
+    let main_doc = parse_xml(&main_xml, &mut main_patched).context("invalid main model XML")?;
 
     let mut all_verts: Vec<[f32; 3]> = Vec::new();
     let mut all_tris: Vec<[u32; 3]> = Vec::new();
@@ -266,9 +268,10 @@ pub fn to_binary_stl(path: &Path) -> Result<Vec<u8>> {
 
                 let want_id: Option<&str> = comp.attribute("objectid");
 
+                let mut ext_patched = String::new();
                 if let Some(ep) = ext_path
                     && let Some(ext_xml) = xml_by_path.get(&ep)
-                    && let Ok(ext_doc) = roxmltree::Document::parse(ext_xml)
+                    && let Ok(ext_doc) = parse_xml(ext_xml, &mut ext_patched)
                 {
                     for ext_obj in ext_doc
                         .descendants()
@@ -438,6 +441,67 @@ fn extract_thumbnail(archive: &mut zip::ZipArchive<std::fs::File>) -> Option<Vec
 }
 
 // Strip HTML tags and decode common entities from Makerworld descriptions
+/// Parse model XML, tolerating undeclared namespace prefixes.
+///
+/// Some slicers write prefixed names such as `p:UUID` (3MF production
+/// extension) without the matching `xmlns:p` declaration. Strict XML parsers
+/// reject that, but the geometry and metadata are fine, so declare any
+/// missing prefix on the root element and parse again. `storage` holds the
+/// patched text, which the returned document borrows.
+fn parse_xml<'a>(
+    xml: &'a str,
+    storage: &'a mut String,
+) -> Result<roxmltree::Document<'a>, roxmltree::Error> {
+    let mut patched = match roxmltree::Document::parse(xml) {
+        Err(roxmltree::Error::UnknownNamespace(prefix, pos)) => declare_namespace(xml, &prefix)
+            .ok_or(roxmltree::Error::UnknownNamespace(prefix, pos))?,
+        other => return other,
+    };
+    // Each pass reports one missing prefix; real files have one or two.
+    for _ in 0..8 {
+        match roxmltree::Document::parse(&patched) {
+            Err(roxmltree::Error::UnknownNamespace(prefix, pos)) => {
+                patched = declare_namespace(&patched, &prefix)
+                    .ok_or(roxmltree::Error::UnknownNamespace(prefix, pos))?;
+            }
+            _ => break,
+        }
+    }
+    tracing::debug!("3mf: declared missing XML namespace prefix(es)");
+    *storage = patched;
+    roxmltree::Document::parse(storage)
+}
+
+/// Add `xmlns:<prefix>="…"` to the root element's start tag.
+fn declare_namespace(xml: &str, prefix: &str) -> Option<String> {
+    let valid = !prefix.is_empty()
+        && prefix != "xmlns"
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !valid {
+        return None;
+    }
+    // Root start tag: first `<` not followed by `?` or `!`.
+    let mut i = 0;
+    let start = loop {
+        let at = i + xml[i..].find('<')?;
+        match xml.as_bytes().get(at + 1) {
+            Some(b'?') | Some(b'!') => i = at + 1,
+            Some(_) => break at,
+            None => return None,
+        }
+    };
+    let name_end =
+        start + 1 + xml[start + 1..].find(|c: char| c.is_whitespace() || c == '/' || c == '>')?;
+    let decl = format!(r#" xmlns:{prefix}="urn:org3d:undeclared:{prefix}""#);
+    let mut out = String::with_capacity(xml.len() + decl.len());
+    out.push_str(&xml[..name_end]);
+    out.push_str(&decl);
+    out.push_str(&xml[name_end..]);
+    Some(out)
+}
+
 fn clean_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
@@ -830,5 +894,52 @@ mod tests {
         assert!((max_x - 50.0).abs() < 0.001, "max x should be 50");
         assert!((max_y - 30.0).abs() < 0.001, "max y should be 30");
         assert!((max_z - 15.0).abs() < 0.001, "max z should be 15");
+    }
+
+    /// Like the Pastamatic winder file: `p:UUID` used without `xmlns:p`.
+    fn undeclared_prefix_3mf() -> Vec<u8> {
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("3D/3dmodel.model", opts).unwrap();
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+<metadata name="Title">Winder</metadata>
+<resources><object id="1" type="model" p:UUID="abc"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="20" z="5"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
+<build p:UUID="def"><item objectid="1" p:UUID="ghi" q:x="1"/></build></model>"#;
+        zip.write_all(xml.as_bytes()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn undeclared_namespace_prefixes_are_tolerated() {
+        let path = tmp_path("undeclared.3mf");
+        std::fs::write(&path, undeclared_prefix_3mf()).unwrap();
+        let meta = extract(&path).unwrap();
+        let stl = to_binary_stl(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(meta.title.as_deref(), Some("Winder"));
+        assert_eq!(meta.triangle_count, Some(1));
+        assert_eq!(stl.len(), 84 + 50, "one triangle");
+    }
+
+    #[test]
+    fn declare_namespace_targets_root_element() {
+        let xml = r#"<?xml version="1.0"?><!-- c --><model a="1"><x p:y="2"/></model>"#;
+        let out = declare_namespace(xml, "p").unwrap();
+        assert!(
+            out.contains(r#"<model xmlns:p="urn:org3d:undeclared:p" a="1">"#),
+            "{out}"
+        );
+        assert!(declare_namespace(xml, "bad\"prefix").is_none());
+        assert!(declare_namespace(xml, "xmlns").is_none());
+        let mut s = String::new();
+        assert!(parse_xml("<a><b p:c=\"1\"/></a>", &mut s).is_ok());
+        let mut s = String::new();
+        assert!(
+            parse_xml("<a><b>", &mut s).is_err(),
+            "other errors still fail"
+        );
     }
 }
