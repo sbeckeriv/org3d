@@ -14,7 +14,7 @@
 # /config  – database, thumbnails, preview cache. Put this on SSD/cache.
 # /library – your 3MF/STL files. Read-only is fine unless you use "Extract ZIPs".
 
-FROM rust:1-bookworm AS build
+FROM rust:1-trixie AS build
 WORKDIR /build
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && mkdir /config-empty
 
 # distroless/cc: glibc + libgcc only, no shell. SQLite is bundled in the binary.
-FROM gcr.io/distroless/cc-debian12
+FROM gcr.io/distroless/cc-debian13
 COPY --from=build /org3d /usr/local/bin/org3d
 # Owned by the runtime user so a fresh named volume is writable.
 COPY --from=build --chown=99:100 /config-empty /config
