@@ -14,7 +14,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -47,12 +47,13 @@ jobs:
         run: cargo check --package org3d-app
 
   # Fails on any RustSec vulnerability in Cargo.lock. "Unmaintained" and
-  # "unsound" notices (currently only Tauri's Linux GTK stack) are warnings.
+  # "unsound" notices are warnings (currently only chrono, pulled in by Tauri
+  # via serde_with; not in the server binary).
   # Also runs weekly so new advisories surface without a code change.
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
